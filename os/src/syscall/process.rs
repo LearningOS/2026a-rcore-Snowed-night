@@ -147,16 +147,19 @@ pub fn sys_kill(pid: usize, signal: u32) -> isize {
 }
 
 /// get_time syscall
-///
-/// YOUR JOB: get time with second and microsecond
-/// HINT: You might reimplement it with virtual memory management.
-/// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Write seconds and microseconds to user memory.
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
+    let micros = crate::timer::get_time_us();
+    let mut bytes = [0; core::mem::size_of::<TimeVal>()];
+    let word = core::mem::size_of::<usize>();
+    bytes[..word].copy_from_slice(&(micros / 1_000_000).to_ne_bytes());
+    bytes[word..].copy_from_slice(&(micros % 1_000_000).to_ne_bytes());
+
+    if crate::mm::copy_to_user(current_user_token(), ts as usize, &bytes) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// mmap syscall

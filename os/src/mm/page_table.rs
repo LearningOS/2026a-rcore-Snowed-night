@@ -156,7 +156,46 @@ impl PageTable {
     }
 }
 
-/// Create mutable `Vec<u8>` slice in kernel space from ptr in other address space. NOTICE: the content pointed to by the pointer `ptr` can cross physical pages.
+/// Validate all destination pages before copying bytes to user space.
+pub fn copy_to_user(token: usize, start: usize, bytes: &[u8]) -> bool {
+    if start == 0 {
+        return false;
+    }
+    let Some(end) = start.checked_add(bytes.len()) else {
+        return false;
+    };
+    let table = PageTable::from_token(token);
+    let mut chunks = Vec::new();
+    let mut addr = start;
+    while addr < end {
+        let va = VirtAddr::from(addr);
+        if usize::from(va) != addr {
+            return false;
+        }
+        let Some(pte) = table.translate(va.floor()) else {
+            return false;
+        };
+        if !pte
+            .flags()
+            .contains(PTEFlags::V | PTEFlags::U | PTEFlags::W)
+        {
+            return false;
+        }
+        let offset = va.page_offset();
+        let len = (end - addr).min(crate::config::PAGE_SIZE - offset);
+        chunks.push((pte.ppn(), offset, len));
+        addr += len;
+    }
+
+    let mut rest = bytes;
+    for (page, offset, len) in chunks {
+        page.get_bytes_array()[offset..offset + len].copy_from_slice(&rest[..len]);
+        rest = &rest[len..];
+    }
+    true
+}
+
+/// Translate a byte buffer through the page table.
 pub fn translated_byte_buffer(token: usize, ptr: *const u8, len: usize) -> Vec<&'static mut [u8]> {
     let page_table = PageTable::from_token(token);
     let mut start = ptr as usize;

@@ -1,7 +1,10 @@
-use crate::sync::{Condvar, Mutex, MutexBlocking, MutexSpin, Semaphore};
+use crate::sync::{thread_id, Condvar, Mutex, MutexBlocking, MutexSpin, Semaphore};
 use crate::task::{block_current_and_run_next, current_process, current_task};
 use crate::timer::{add_timer, get_time_ms};
 use alloc::sync::Arc;
+use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
+
+const DEADLOCK: isize = -0xDEAD;
 /// sleep syscall
 pub fn sys_sleep(ms: usize) -> isize {
     trace!(
@@ -69,11 +72,29 @@ pub fn sys_mutex_lock(mutex_id: usize) -> isize {
             .tid
     );
     let process = current_process();
-    let process_inner = process.inner_exclusive_access();
-    let mutex = Arc::clone(process_inner.mutex_list[mutex_id].as_ref().unwrap());
+    let mut process_inner = process.inner_exclusive_access();
+    let Some(mutex) = process_inner.mutex_list.get(mutex_id).and_then(Option::as_ref).cloned() else {
+        return -1;
+    };
+    let tid = thread_id(&current_task().unwrap());
+    if process_inner.deadlock_enabled {
+        let mut owner = mutex.owner();
+        let mut seen = BTreeSet::new();
+        while let Some(other) = owner {
+            if other == tid || !seen.insert(other) {
+                return DEADLOCK;
+            }
+            owner = process_inner.mutex_waits.get(&other)
+                .and_then(|&id| process_inner.mutex_list[id].as_ref())
+                .and_then(|lock| lock.owner())
+                .filter(|&next| next != other);
+        }
+    }
+    process_inner.mutex_waits.insert(tid, mutex_id);
     drop(process_inner);
     drop(process);
     mutex.lock();
+    current_process().inner_exclusive_access().mutex_waits.remove(&tid);
     0
 }
 /// mutex unlock syscall
@@ -164,8 +185,17 @@ pub fn sys_semaphore_down(sem_id: usize) -> isize {
     );
     let process = current_process();
     let process_inner = process.inner_exclusive_access();
-    let sem = Arc::clone(process_inner.semaphore_list[sem_id].as_ref().unwrap());
+    let Some(sem) = process_inner.semaphore_list.get(sem_id).and_then(Option::as_ref).cloned() else {
+        return -1;
+    };
+    let would_wait = sem.inner.exclusive_access().count <= 0;
+    if process_inner.deadlock_enabled && would_wait
+        && semaphore_deadlock(&process_inner.semaphore_list, thread_id(&current_task().unwrap()), sem_id)
+    {
+        return DEADLOCK;
+    }
     drop(process_inner);
+    drop(process);
     sem.down();
     0
 }
@@ -239,13 +269,50 @@ pub fn sys_condvar_wait(condvar_id: usize, mutex_id: usize) -> isize {
     let condvar = Arc::clone(process_inner.condvar_list[condvar_id].as_ref().unwrap());
     let mutex = Arc::clone(process_inner.mutex_list[mutex_id].as_ref().unwrap());
     drop(process_inner);
-    condvar.wait(mutex);
+    drop(process);
+    mutex.unlock();
+    drop(mutex);
+    condvar.wait();
+    sys_mutex_lock(mutex_id)
+}
+/// 为当前进程设置死锁检测开关。
+pub fn sys_enable_deadlock_detect(enabled: usize) -> isize {
+    if enabled > 1 {
+        return -1;
+    }
+    current_process().inner_exclusive_access().deadlock_enabled = enabled == 1;
     0
 }
-/// enable deadlock detection syscall
-///
-/// YOUR JOB: Implement deadlock detection, but might not all in this syscall
-pub fn sys_enable_deadlock_detect(_enabled: usize) -> isize {
-    trace!("kernel: sys_enable_deadlock_detect NOT IMPLEMENTED");
-    -1
+
+fn semaphore_deadlock(semaphores: &[Option<Arc<Semaphore>>], tid: usize, requested: usize) -> bool {
+    let mut available = Vec::new();
+    let mut allocations: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut waiting = BTreeMap::new();
+    for (resource, semaphore) in semaphores.iter().enumerate() {
+        let Some(semaphore) = semaphore else {
+            available.push(0);
+            continue;
+        };
+        let inner = semaphore.inner.exclusive_access();
+        available.push(inner.count.max(0) as usize);
+        for (&owner, &count) in &inner.allocations {
+            allocations.entry(owner).or_default().push((resource, count));
+        }
+        for task in &inner.wait_queue {
+            waiting.insert(thread_id(task), resource);
+        }
+    }
+    waiting.insert(tid, requested);
+    for &waiter in waiting.keys() {
+        allocations.entry(waiter).or_default();
+    }
+    // 模拟能继续的线程归还已有资源，直到无法再推进。
+    while let Some(thread) = allocations.keys().copied().find(|thread| {
+        waiting.get(thread).map_or(true, |&resource| available[resource] > 0)
+    }) {
+        for (resource, count) in allocations.remove(&thread).unwrap() {
+            available[resource] += count;
+        }
+    }
+    allocations.contains_key(&tid)
 }

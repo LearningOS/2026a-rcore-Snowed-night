@@ -10,6 +10,7 @@ use crate::mm::{translated_refmut, MemorySet, KERNEL_SPACE};
 use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
 use crate::trap::{trap_handler, TrapContext};
 use alloc::string::String;
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -45,6 +46,8 @@ pub struct ProcessControlBlockInner {
     pub task_res_allocator: RecycleAllocator,
     /// mutex list
     pub mutex_list: Vec<Option<Arc<dyn Mutex>>>,
+    pub(crate) deadlock_enabled: bool,
+    pub(crate) mutex_waits: BTreeMap<usize, usize>,
     /// semaphore list
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     /// condvar list
@@ -117,6 +120,8 @@ impl ProcessControlBlock {
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
                     mutex_list: Vec::new(),
+                    deadlock_enabled: false,
+                    mutex_waits: BTreeMap::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
                 })
@@ -243,6 +248,8 @@ impl ProcessControlBlock {
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
                     mutex_list: Vec::new(),
+                    deadlock_enabled: false,
+                    mutex_waits: BTreeMap::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
                 })
