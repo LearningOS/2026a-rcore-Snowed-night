@@ -1,4 +1,5 @@
 //! Types related to task management & Functions for completely changing TCB
+//! 维护进程资源、生命周期和 Stride 调度字段。
 use super::TaskContext;
 use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle};
 use crate::config::TRAP_CONTEXT_BASE;
@@ -8,6 +9,8 @@ use crate::trap::{trap_handler, TrapContext};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::RefMut;
+
+const DEFAULT_PRIORITY: u64 = 16;
 
 /// Task control block structure
 ///
@@ -50,6 +53,9 @@ pub struct TaskControlBlockInner {
     /// Maintain the execution status of the current process
     pub task_status: TaskStatus,
 
+    pub(crate) priority: u64,      // 优先级权重，初始为 16，最小为 2。
+    pub(super) stride_total: u64,  // 累计调度步长。
+
     /// Application address space
     pub memory_set: MemorySet,
 
@@ -89,8 +95,6 @@ impl TaskControlBlockInner {
 
 impl TaskControlBlock {
     /// Create a new process
-    ///
-    /// At present, it is only used for the creation of initproc
     pub fn new(elf_data: &[u8]) -> Self {
         // memory_set with elf program headers/trampoline/trap context/user stack
         let (memory_set, user_sp, entry_point) = MemorySet::from_elf(elf_data);
@@ -112,6 +116,8 @@ impl TaskControlBlock {
                     base_size: user_sp,
                     task_cx: TaskContext::goto_trap_return(kernel_stack_top),
                     task_status: TaskStatus::Ready,
+                    priority: DEFAULT_PRIORITY,
+                    stride_total: 0,
                     memory_set,
                     parent: None,
                     children: Vec::new(),
@@ -150,6 +156,9 @@ impl TaskControlBlock {
         inner.trap_cx_ppn = trap_cx_ppn;
         // initialize base_size
         inner.base_size = user_sp;
+        // 重置堆边界，避免 sbrk 沿用旧地址空间的堆位置。
+        inner.heap_bottom = user_sp;
+        inner.program_brk = user_sp;
         // initialize trap_cx
         let trap_cx = inner.get_trap_cx();
         *trap_cx = TrapContext::app_init_context(
@@ -185,6 +194,8 @@ impl TaskControlBlock {
                     base_size: parent_inner.base_size,
                     task_cx: TaskContext::goto_trap_return(kernel_stack_top),
                     task_status: TaskStatus::Ready,
+                    priority: DEFAULT_PRIORITY,
+                    stride_total: 0,
                     memory_set,
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
