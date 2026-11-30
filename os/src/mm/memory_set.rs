@@ -1,5 +1,6 @@
 //! Implementation of [`MapArea`] and [`MemorySet`].
 
+use super::frame_allocator::available_frames;
 use super::{frame_alloc, FrameTracker};
 use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
@@ -37,6 +38,19 @@ lazy_static! {
 pub struct MemorySet {
     page_table: PageTable,
     areas: Vec<MapArea>,
+    anonymous_pages: BTreeMap<VirtPageNum, FrameTracker>,
+}
+
+const USER_ADDRESS_END: usize = 1 << 38;
+
+fn anonymous_page_range(start: usize, len: usize) -> Option<VPNRange> {
+    let end = start.checked_add(len)?;
+    if start % PAGE_SIZE != 0 || start >= USER_ADDRESS_END || end > USER_ADDRESS_END {
+        return None;
+    }
+    let start_page = VirtPageNum(start / PAGE_SIZE);
+    let end_page = VirtPageNum(end.div_ceil(PAGE_SIZE));
+    Some(VPNRange::new(start_page, end_page))
 }
 
 impl MemorySet {
@@ -45,11 +59,75 @@ impl MemorySet {
         Self {
             page_table: PageTable::new(),
             areas: Vec::new(),
+            anonymous_pages: BTreeMap::new(),
         }
     }
     /// Get the page table token
     pub fn token(&self) -> usize {
         self.page_table.token()
+    }
+    pub(crate) fn mmap(&mut self, start: usize, len: usize, prot: usize) -> bool {
+        if prot == 0 || prot & !0b111 != 0 {
+            return false;
+        }
+        let Some(pages) = anonymous_page_range(start, len) else {
+            return false;
+        };
+        if len.div_ceil(PAGE_SIZE) > available_frames() || self.overlaps_mapping(pages) {
+            return false;
+        }
+        let flags = PTEFlags::from_bits_truncate((prot as u8) << 1) | PTEFlags::U;
+        for page in pages {
+            if self.try_map_anonymous_page(page, flags).is_none() {
+                // 回收本次已分配的页面，保留原有映射。
+                self.unmap_anonymous_pages(VPNRange::new(pages.get_start(), page));
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn munmap(&mut self, start: usize, len: usize) -> bool {
+        let Some(pages) = anonymous_page_range(start, len) else {
+            return false;
+        };
+        if pages
+            .into_iter()
+            .any(|page| !self.anonymous_pages.contains_key(&page))
+        {
+            return false;
+        }
+        self.unmap_anonymous_pages(pages);
+        true
+    }
+
+    fn overlaps_mapping(&self, pages: VPNRange) -> bool {
+        pages.into_iter().any(|page| {
+            self.page_table
+                .translate(page)
+                .is_some_and(|entry| entry.is_valid())
+        })
+    }
+
+    fn try_map_anonymous_page(
+        &mut self,
+        page: VirtPageNum,
+        flags: PTEFlags,
+    ) -> Option<PhysPageNum> {
+        let frame = frame_alloc()?;
+        let ppn = frame.ppn;
+        if !self.page_table.try_map(page, ppn, flags) {
+            return None;
+        }
+        self.anonymous_pages.insert(page, frame);
+        Some(ppn)
+    }
+
+    fn unmap_anonymous_pages(&mut self, pages: VPNRange) {
+        for page in pages {
+            self.page_table.unmap_and_reclaim(page);
+            self.anonymous_pages.remove(&page);
+        }
     }
     /// Assume that no conflicts.
     pub fn insert_framed_area(
@@ -256,12 +334,18 @@ impl MemorySet {
             .iter_mut()
             .find(|area| area.vpn_range.get_start() == start.floor())
         {
-            area.append_to(&mut self.page_table, new_end.ceil());
+            let new_end = new_end.ceil();
+            if self.anonymous_pages.range(area.vpn_range.get_end()..new_end).next().is_some() {
+                return false;
+            }
+            area.append_to(&mut self.page_table, new_end);
             true
         } else {
             false
         }
     }
+
+
 }
 /// map area structure, controls a contiguous piece of virtual memory
 pub struct MapArea {
