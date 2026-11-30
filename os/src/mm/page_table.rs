@@ -99,7 +99,7 @@ impl PageTable {
                 break;
             }
             if !pte.is_valid() {
-                let frame = frame_alloc().unwrap();
+                let frame = frame_alloc()?;
                 *pte = PageTableEntry::new(frame.ppn, PTEFlags::V);
                 self.frames.push(frame);
             }
@@ -128,9 +128,19 @@ impl PageTable {
     /// set the map between virtual page number and physical page number
     #[allow(unused)]
     pub fn map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) {
-        let pte = self.find_pte_create(vpn).unwrap();
-        assert!(!pte.is_valid(), "vpn {:?} is mapped before mapping", vpn);
+        assert!(self.try_map(vpn, ppn, flags), "could not map vpn {:?}", vpn);
+    }
+
+    pub(super) fn try_map(&mut self, vpn: VirtPageNum, ppn: PhysPageNum, flags: PTEFlags) -> bool {
+        let Some(pte) = self.find_pte_create(vpn) else {
+            self.reclaim_empty_tables(vpn);
+            return false;
+        };
+        if pte.is_valid() {
+            return false;
+        }
         *pte = PageTableEntry::new(ppn, flags | PTEFlags::V);
+        true
     }
     /// remove the map between virtual page number and physical page number
     #[allow(unused)]
@@ -138,6 +148,44 @@ impl PageTable {
         let pte = self.find_pte(vpn).unwrap();
         assert!(pte.is_valid(), "vpn {:?} is invalid before unmapping", vpn);
         *pte = PageTableEntry::empty();
+    }
+
+    pub(super) fn unmap_and_reclaim(&mut self, vpn: VirtPageNum) {
+        self.unmap(vpn);
+        self.reclaim_empty_tables(vpn);
+    }
+
+    fn reclaim_empty_tables(&mut self, vpn: VirtPageNum) {
+        // 从叶级向根部回收空页表，保留仍含有效映射的节点。
+        let [root_index, middle_index, _] = vpn.indexes();
+        let root_entry = &mut self.root_ppn.get_pte_array()[root_index];
+        if !root_entry.is_valid() {
+            return;
+        }
+        let middle_table = root_entry.ppn().get_pte_array();
+        let middle_entry = &mut middle_table[middle_index];
+        if middle_entry.is_valid()
+            && middle_entry
+                .ppn()
+                .get_pte_array()
+                .iter()
+                .all(|pte| !pte.is_valid())
+        {
+            self.release_table(middle_entry);
+        }
+        if middle_table.iter().all(|pte| !pte.is_valid()) {
+            self.release_table(root_entry);
+        }
+    }
+
+    fn release_table(&mut self, entry: &mut PageTableEntry) {
+        let index = self
+            .frames
+            .iter()
+            .position(|frame| frame.ppn == entry.ppn())
+            .unwrap();
+        *entry = PageTableEntry::empty();
+        self.frames.swap_remove(index);
     }
     /// get the page table entry from the virtual page number
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
@@ -158,7 +206,46 @@ impl PageTable {
     }
 }
 
-/// Translate&Copy a ptr[u8] array with LENGTH len to a mutable u8 Vec through page table
+/// Validate all destination pages before copying bytes to user space.
+pub fn copy_to_user(token: usize, start: usize, bytes: &[u8]) -> bool {
+    if start == 0 {
+        return false;
+    }
+    let Some(end) = start.checked_add(bytes.len()) else {
+        return false;
+    };
+    let table = PageTable::from_token(token);
+    let mut chunks = Vec::new();
+    let mut addr = start;
+    while addr < end {
+        let va = VirtAddr::from(addr);
+        if usize::from(va) != addr {
+            return false;
+        }
+        let Some(pte) = table.translate(va.floor()) else {
+            return false;
+        };
+        if !pte
+            .flags()
+            .contains(PTEFlags::V | PTEFlags::U | PTEFlags::W)
+        {
+            return false;
+        }
+        let offset = va.page_offset();
+        let len = (end - addr).min(crate::config::PAGE_SIZE - offset);
+        chunks.push((pte.ppn(), offset, len));
+        addr += len;
+    }
+
+    let mut rest = bytes;
+    for (page, offset, len) in chunks {
+        page.get_bytes_array()[offset..offset + len].copy_from_slice(&rest[..len]);
+        rest = &rest[len..];
+    }
+    true
+}
+
+/// Translate a byte buffer through the page table.
 pub fn translated_byte_buffer(token: usize, ptr: *const u8, len: usize) -> Vec<&'static mut [u8]> {
     let page_table = PageTable::from_token(token);
     let mut start = ptr as usize;
@@ -180,6 +267,43 @@ pub fn translated_byte_buffer(token: usize, ptr: *const u8, len: usize) -> Vec<&
     }
     v
 }
+
+/// Read a NUL-terminated string from user space.
+pub fn read_user_cstr(token: usize, ptr: *const u8, max_len: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+
+    let page_table = PageTable::from_token(token);
+    let mut addr = ptr as usize;
+    let mut bytes = Vec::new();
+    while bytes.len() < max_len {
+        let va = VirtAddr::from(addr);
+        if usize::from(va) != addr {
+            return None;
+        }
+        let pte = page_table.translate(va.floor())?;
+        if !pte
+            .flags()
+            .contains(PTEFlags::V | PTEFlags::U | PTEFlags::R)
+        {
+            return None;
+        }
+
+        let page = pte.ppn().get_bytes_array();
+        let offset = va.page_offset();
+        let len = (page.len() - offset).min(max_len - bytes.len());
+        let chunk = &page[offset..offset + len];
+        if let Some(end) = chunk.iter().position(|&byte| byte == 0) {
+            bytes.extend_from_slice(&chunk[..end]);
+            return String::from_utf8(bytes).ok();
+        }
+        bytes.extend_from_slice(chunk);
+        addr = addr.checked_add(len)?;
+    }
+    None
+}
+
 
 /// Translate&Copy a ptr[u8] array end with `\0` to a `String` Vec through page table
 pub fn translated_str(token: usize, ptr: *const u8) -> String {

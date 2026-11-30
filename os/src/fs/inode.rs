@@ -4,7 +4,7 @@
 //!
 //! `UPSafeCell<OSInodeInner>` -> `OSInode`: for static `ROOT_INODE`,we
 //! need to wrap `OSInodeInner` into `UPSafeCell`
-use super::File;
+use super::{File, Stat, StatMode};
 use crate::drivers::BLOCK_DEVICE;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
@@ -31,6 +31,7 @@ pub struct OSInodeInner {
 impl OSInode {
     /// create a new inode in memory
     pub fn new(readable: bool, writable: bool, inode: Arc<Inode>) -> Self {
+        inode.retain_open();
         Self {
             readable,
             writable,
@@ -56,6 +57,7 @@ impl OSInode {
 }
 
 lazy_static! {
+    /// easy-fs 根目录的 inode。
     pub static ref ROOT_INODE: Arc<Inode> = {
         let efs = EasyFileSystem::open(BLOCK_DEVICE.clone());
         Arc::new(EasyFileSystem::root_inode(&efs))
@@ -125,7 +127,17 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     }
 }
 
+impl Drop for OSInode {
+    fn drop(&mut self) {
+        self.inner.exclusive_access().inode.release_open(&ROOT_INODE);
+    }
+}
+
 impl File for OSInode {
+    fn stat(&self) -> Option<Stat> {
+        let (ino, nlink) = self.inner.exclusive_access().inode.stat(&ROOT_INODE);
+        Some(Stat { dev: 0, ino: ino as u64, mode: StatMode::FILE, nlink, pad: [0; 7] })
+    }
     fn readable(&self) -> bool {
         self.readable
     }

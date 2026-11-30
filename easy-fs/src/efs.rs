@@ -4,6 +4,7 @@ use super::{
 };
 use crate::BLOCK_SZ;
 use alloc::sync::Arc;
+use alloc::collections::BTreeMap;
 use spin::Mutex;
 ///An easy file system on block
 pub struct EasyFileSystem {
@@ -15,6 +16,7 @@ pub struct EasyFileSystem {
     pub data_bitmap: Bitmap,
     inode_area_start_block: u32,
     data_area_start_block: u32,
+    pub(crate) opens: BTreeMap<u32, usize>,
 }
 
 type DataBlock = [u8; BLOCK_SZ];
@@ -45,6 +47,7 @@ impl EasyFileSystem {
             data_bitmap,
             inode_area_start_block: 1 + inode_bitmap_blocks,
             data_area_start_block: 1 + inode_total_blocks + data_bitmap_blocks,
+            opens: BTreeMap::new(),
         };
         // clear all blocks
         for i in 0..total_blocks {
@@ -99,6 +102,7 @@ impl EasyFileSystem {
                     ),
                     inode_area_start_block: 1 + super_block.inode_bitmap_blocks,
                     data_area_start_block: 1 + inode_total_blocks + super_block.data_bitmap_blocks,
+                    opens: BTreeMap::new(),
                 };
                 Arc::new(Mutex::new(efs))
             })
@@ -128,6 +132,22 @@ impl EasyFileSystem {
     /// Allocate a new inode
     pub fn alloc_inode(&mut self) -> u32 {
         self.inode_bitmap.alloc(&self.block_device).unwrap() as u32
+    }
+
+    pub(crate) fn inode_id(&self, block: usize, offset: usize) -> u32 {
+        let size = core::mem::size_of::<DiskInode>();
+        ((block - self.inode_area_start_block as usize) * (BLOCK_SZ / size) + offset / size) as u32
+    }
+
+    pub(crate) fn free_inode(&mut self, id: u32) {
+        let (block, offset) = self.get_disk_inode_pos(id);
+        let blocks = get_block_cache(block as usize, self.block_device.clone())
+            .lock()
+            .modify(offset, |inode: &mut DiskInode| inode.clear_size(&self.block_device));
+        for block in blocks {
+            self.dealloc_data(block);
+        }
+        self.inode_bitmap.dealloc(&self.block_device, id as usize);
     }
 
     /// Allocate a data block
